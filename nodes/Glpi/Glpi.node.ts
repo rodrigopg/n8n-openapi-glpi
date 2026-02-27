@@ -6,6 +6,7 @@ import {
   IHttpRequestOptions,
   IDataObject,
   NodeOperationError,
+  INodeProperties,
 } from 'n8n-workflow';
 import {
   N8NPropertiesBuilder,
@@ -21,8 +22,16 @@ import * as doc from './openapi.json';
  * IT Asset Management and Helpdesk System
  */
 
-// Ensure option values match the displayed operation names so displayOptions work correctly
+// Ensure operation values always follow "METHOD /path" format, regardless of
+// whether the OpenAPI spec has operationIds. DefaultOperationParser.name() falls back to
+// lodash.startCase(operationId) when an operationId is present, producing e.g.
+// "Get Ticket By Id" instead of "GET /Assistance/Ticket/{id}". Overriding name() here
+// guarantees execute() can always split on the first space to get method and path.
 class OperationParser extends DefaultOperationParser {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  name(operation: any, context: OperationContext): string {
+    return context.method.toUpperCase() + ' ' + context.pattern;
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   value(operation: any, context: OperationContext): string {
     return this.name(operation, context);
@@ -37,8 +46,114 @@ const config: N8NPropertiesBuilderConfig = {
 // Create the properties builder instance with our OpenAPI document
 const parser = new N8NPropertiesBuilder(doc, config);
 
+// For optional body fields in write operations (POST/PUT/PATCH), the builder assigns a
+// concrete default (first enum value for options, true for booleans, 0 for numbers).
+// This causes those fields to be included in every request even when the user hasn't
+// touched them, silently overwriting existing values or sending unintended data on create.
+// We post-process the generated properties to make optional body fields in all write
+// operations start with an empty/null default so they are only sent when the user
+// explicitly fills them in.
+function makeOptionalWriteFieldsNullable(props: INodeProperties[]): INodeProperties[] {
+  return props.map((prop) => {
+    // Only apply to body parameters
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const routing = (prop as any).routing;
+    if (routing?.send?.type !== 'body') return prop;
+
+    // Required fields should keep their defaults
+    if (prop.required) return prop;
+
+    // Only apply when ALL operations for this field are write operations (POST/PUT/PATCH)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const ops: unknown = (prop as any).displayOptions?.show?.operation;
+    if (!Array.isArray(ops) || ops.length === 0) return prop;
+    const onlyWriteOps = (ops as string[]).every(
+      (op) => op.startsWith('POST ') || op.startsWith('PATCH ') || op.startsWith('PUT '),
+    );
+    if (!onlyWriteOps) return prop;
+
+    if (prop.type === 'boolean') {
+      // Booleans can't be left blank in the UI; convert to an options field so the
+      // user can explicitly choose true/false or leave "(No change)" to omit the field.
+      return {
+        ...prop,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        type: 'options' as any,
+        options: [
+          { name: '(No Change)', value: '' },
+          { name: 'True', value: true },
+          { name: 'False', value: false },
+        ],
+        default: '',
+      };
+    }
+
+    if (prop.type === 'options') {
+      // Enum fields (e.g. Urgency, Impact, Priority, Status, Type) default to the first
+      // enum value. Prepend a "(No change)" option so the field is omitted when untouched.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const existingOptions = ((prop as any).options as any[]) ?? [];
+      return {
+        ...prop,
+        options: [{ name: '(No Change)', value: '' }, ...existingOptions],
+        default: '',
+      };
+    }
+
+    if (prop.type === 'number') {
+      // Number fields default to 0; use null so getNodeParameter returns null when
+      // untouched, which isEmptyValue() treats as empty and skips.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return { ...prop, default: null as any };
+    }
+
+    return prop;
+  });
+}
+
 // Generate all the properties (fields, operations, etc.) from the OpenAPI spec
-const properties = parser.build();
+const properties = makeOptionalWriteFieldsNullable(parser.build());
+
+// Pre-index routable properties (body/query/header) by operation value so that
+// execute() can look them up in O(1) instead of scanning all properties on every call.
+// The OpenAPI spec generates thousands of properties; iterating them all per item
+// would make execution noticeably slow.
+const operationPropertiesMap = new Map<string, INodeProperties[]>();
+for (const prop of properties) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const routing = (prop as any).routing;
+  const sendType: string | undefined = routing?.send?.type;
+  if (!sendType || !['body', 'query', 'header'].includes(sendType)) continue;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const ops: unknown = (prop as any).displayOptions?.show?.operation;
+  if (!Array.isArray(ops)) continue;
+  for (const op of ops as string[]) {
+    if (!operationPropertiesMap.has(op)) operationPropertiesMap.set(op, []);
+    operationPropertiesMap.get(op)!.push(prop);
+  }
+}
+
+// Returns true for values that should be omitted from body/query params.
+// n8n serializes uncompleted JSON fields as strings like "{}" or "[\n  {}\n]"
+// before they reach execute(), so we must handle both raw and stringified forms.
+const isEmptyValue = (val: unknown): boolean => {
+  // Do NOT treat 0 as empty: it is a valid value in many GLPI fields
+  // (e.g. entity=0 is the root entity, start=0 for pagination).
+  if (val === undefined || val === null || val === '') return true;
+  if (typeof val === 'string') {
+    const t = val.trim();
+    if (t === '{}' || t === '[]') return true;
+    try { return isEmptyValue(JSON.parse(t)); } catch {}
+  }
+  if (Array.isArray(val)) {
+    return val.length === 0 ||
+      val.every(v => typeof v === 'object' && v !== null && Object.keys(v).length === 0);
+  }
+  if (typeof val === 'object') {
+    return Object.keys(val as object).length === 0;
+  }
+  return false;
+};
 
 export class Glpi implements INodeType {
   description: INodeTypeDescription = {
@@ -60,168 +175,154 @@ export class Glpi implements INodeType {
         required: true,
       },
     ],
-    requestDefaults: {
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      baseURL: '={{$credentials.glpiUrl}}/api.php',
-    },
     properties: properties,
-		usableAsTool: true,
+    usableAsTool: true,
   };
 
   async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
     const items = this.getInputData();
     const returnData: INodeExecutionData[] = [];
 
+    // Read credentials once and obtain an OAuth2 access token before the item loop.
+    // n8n's httpRequestWithAuthentication requires a token already stored in the credential
+    // store (populated by clicking "Connect" in the UI). For GLPI's password grant there is
+    // no browser consent screen and n8n does not auto-fetch the token, so we do it manually.
+    // The token is fetched once and reused for all items in this execution.
+    const credentials = await this.getCredentials('glpiOAuth2Api');
+    const baseUrl = (credentials.glpiUrl as string).replace(/\/+$/, '');
+    const tokenUrl = `${baseUrl}/api.php/token`;
+
+    // Serialize body as a URL-encoded string to guarantee correct Content-Type handling
+    // regardless of the n8n version (avoids ambiguity of object body + json:true).
+    const tokenBodyEntries: Record<string, string> = {
+      grant_type: 'password',
+      username: credentials.username as string,
+      password: credentials.password as string,
+      scope: (credentials.scope as string) || 'api',
+    };
+    // Include client credentials only when provided (public clients omit them).
+    if (credentials.clientId) tokenBodyEntries.client_id = credentials.clientId as string;
+    if (credentials.clientSecret) tokenBodyEntries.client_secret = credentials.clientSecret as string;
+
+    const tokenResponse = await this.helpers.httpRequest({
+      method: 'POST',
+      url: tokenUrl,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(tokenBodyEntries).toString(),
+      json: true,
+      skipSslCertificateValidation: !!(credentials.ignoreSSLIssues),
+    });
+
+    const accessToken = tokenResponse.access_token as string;
+    if (!accessToken) {
+      throw new NodeOperationError(
+        this.getNode(),
+        'OAuth2 token request succeeded but returned no access_token. Check GLPI credentials.',
+      );
+    }
+
     for (let i = 0; i < items.length; i++) {
       try {
-        // Get the operation parameter from the OpenAPI-generated properties
         const operation = this.getNodeParameter('operation', i) as string;
 
-        // Parse the operation ID to extract HTTP method and path
-        // Format: "GET -Administration-User-Me" -> method: GET, path: /Administration/User/Me
+        // OperationParser guarantees format "METHOD /path" (e.g. "GET /Assistance/Ticket").
         const operationParts = operation.split(' ');
-        const method = operationParts[0] as string;
-        const pathPart = operationParts[1]?.replace(/^-/, '') || '';
-        let path = '/' + pathPart.replace(/-/g, '/');
+        const method = operationParts[0];
+        const pathPart = operationParts[1] || '';
 
-        // Replace path parameters (e.g., {id}, {name}) with actual values
-        const pathParamRegex = /\{([^}]+)\}/g;
-        let match;
-        while ((match = pathParamRegex.exec(path)) !== null) {
-          const paramName = match[1];
-          try {
-            const paramValue = this.getNodeParameter(paramName, i) as string;
-            path = path.replace(`{${paramName}}`, encodeURIComponent(paramValue));
-          } catch {
-            // Parameter not found, leave as is
-          }
+        const validMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
+        if (!validMethods.includes(method)) {
+          throw new NodeOperationError(this.getNode(), `Invalid HTTP method parsed from operation: "${method}"`);
         }
 
-        // Build the request options
-        // Note: url is just the path, baseURL is set in requestDefaults
+        // Build path — OperationParser uses context.pattern which always starts with '/'.
+        let path = pathPart.startsWith('/') ? pathPart : '/' + pathPart;
+
+        // Replace path parameters using replace+callback to avoid the lastIndex/mutation bug
+        // that a while+exec loop with a stateful /g regex would produce.
+        path = path.replace(/\{([^}]+)\}/g, (placeholder, paramName: string) => {
+          try {
+            return encodeURIComponent(this.getNodeParameter(paramName, i) as string);
+          } catch {
+            return placeholder;
+          }
+        });
+
+        // Fail loudly if any path parameter went unresolved — a silent {id} in the URL
+        // produces a cryptic 404 that is very hard to debug.
+        const unresolved = path.match(/\{[^}]+\}/g);
+        if (unresolved) {
+          throw new NodeOperationError(
+            this.getNode(),
+            `Missing required path parameter(s): ${unresolved.join(', ')}`,
+          );
+        }
+
         const requestOptions: IHttpRequestOptions = {
           method: method as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-          url: path,
+          url: `${baseUrl}/api.php${path}`,
           headers: {
-            'Accept': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${accessToken}`,
           },
+          json: true,
+          skipSslCertificateValidation: !!(credentials.ignoreSSLIssues),
         };
 
-        // Add Content-Type header and body for methods that support it
+        // Use the pre-indexed map: O(1) lookup per operation instead of O(n) scan.
+        const operationProps = operationPropertiesMap.get(operation) ?? [];
+        const bodyData: IDataObject = {};
+        const queryParams: IDataObject = {};
+
+        for (const prop of operationProps) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const routing = (prop as any).routing;
+          const sendType: string = routing.send.type;
+
+          try {
+            const value = this.getNodeParameter(prop.name, i);
+            if (isEmptyValue(value)) continue;
+
+            const key: string = routing.send.property ?? prop.name;
+
+            if (sendType === 'body') {
+              bodyData[key] = value;
+            } else if (sendType === 'query') {
+              queryParams[key] = value;
+            } else {
+              // header — use the real header name from the spec, not the property name
+              requestOptions.headers![key] = String(value);
+            }
+          } catch (error) {
+            // Re-throw real evaluation errors (e.g. invalid expression, type mismatch)
+            // so they surface with a useful message instead of silently dropping the field.
+            // Only swallow soft "parameter not available in this context" failures.
+            if (error instanceof NodeOperationError) throw error;
+          }
+        }
+
         if (['POST', 'PUT', 'PATCH'].includes(method)) {
           requestOptions.headers!['Content-Type'] = 'application/json';
-
-          // Get body parameters if they exist
-          try {
-            const bodyParameters = this.getNodeParameter('requestBody', i, {}) as IDataObject;
-            if (Object.keys(bodyParameters).length > 0) {
-              requestOptions.body = bodyParameters;
-            }
-          } catch {
-            // requestBody parameter might not exist for all operations
+          if (Object.keys(bodyData).length > 0) {
+            requestOptions.body = bodyData;
           }
         }
 
-        // Add query parameters if they exist
-        try {
-          const queryParameters = this.getNodeParameter('queryParameters', i, {}) as IDataObject;
-          if (Object.keys(queryParameters).length > 0) {
-            requestOptions.qs = queryParameters;
-          }
-        } catch {
-          // queryParameters might not exist for all operations
+        if (Object.keys(queryParams).length > 0) {
+          requestOptions.qs = queryParams;
         }
 
-        // Add header parameters from OpenAPI spec (GLPI-specific headers)
-        const headerParams = ['Accept-Language', 'GLPI-Entity', 'GLPI-Profile', 'GLPI-Entity-Recursive'];
-        for (const headerName of headerParams) {
-          try {
-            const headerValue = this.getNodeParameter(headerName, i);
-            if (headerValue !== undefined && headerValue !== null && headerValue !== '') {
-              requestOptions.headers![headerName] = String(headerValue);
-            }
-          } catch {
-            // Header parameter doesn't exist for this operation
-          }
-        }
-
-        // Get credentials for OAuth2 authentication
-        const credentials = await this.getCredentials('glpiOAuth2Api');
-
-        // Get or refresh OAuth2 token manually
-        let accessToken = '';
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const tokenData = credentials.oauthTokenData as any;
-
-        // Check if we have a valid token
-        if (tokenData && tokenData.access_token && tokenData.expires_at) {
-          const now = Math.floor(Date.now() / 1000);
-          if (tokenData.expires_at > now) {
-            // Token is still valid
-            accessToken = tokenData.access_token;
-          }
-        }
-
-        // If no valid token, get a new one
-        if (!accessToken) {
-          try {
-            const tokenResponse = await this.helpers.httpRequest({
-              method: 'POST',
-              url: credentials.accessTokenUrl as string,
-              auth: {
-                username: credentials.clientId as string,
-                password: credentials.clientSecret as string,
-              },
-              body: {
-                grant_type: 'password',
-                username: credentials.username,
-                password: credentials.password,
-                scope: credentials.scope,
-              },
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-              },
-              json: true,
-            });
-
-            accessToken = tokenResponse.access_token;
-
-            // TODO: Save token back to credentials for caching
-            // This would require updating the credential, which is complex
-          } catch (error) {
-            const errorMessage = `OAuth2 token request failed: ${error instanceof Error ? error.message : String(error)}`;
-            throw new NodeOperationError(this.getNode(), errorMessage);
-          }
-        }
-
-        // Add the access token to the request
-        requestOptions.headers!['Authorization'] = `Bearer ${accessToken}`;
-
-        // Build full URL
-        const fullUrl = `${credentials.glpiUrl}/api.php${path}`;
-        requestOptions.url = fullUrl;
-
-        // Ensure response is parsed as JSON
-        requestOptions.json = true;
-
-        // Execute the request with the access token
         const response = await this.helpers.httpRequest(requestOptions);
 
-        // Handle the response
         if (Array.isArray(response)) {
-          returnData.push(...response.map(item => ({ json: item })));
+          returnData.push(...response.map((item) => ({ json: item })));
         } else {
-          returnData.push({ json: response });
+          returnData.push({ json: response as IDataObject });
         }
       } catch (error) {
         if (this.continueOnFail()) {
           returnData.push({
-            json: {
-              error: error instanceof Error ? error.message : String(error),
-            },
+            json: { error: error instanceof Error ? error.message : String(error) },
           });
           continue;
         }
